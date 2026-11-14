@@ -78,7 +78,7 @@ def adapter():
     value._app = SimpleNamespace(
         id="test-bot", send=AsyncMock(return_value=SimpleNamespace(id="sent-1")),
         reply=AsyncMock(return_value=SimpleNamespace(id="reply-1")),
-        activity_sender=SimpleNamespace(send=AsyncMock(return_value=SimpleNamespace(id="card-1"))))
+        api=SimpleNamespace(service_url="https://smba.trafficmanager.net/teams/"))
     value.handle_message = AsyncMock()
     value._graph_files = SimpleNamespace(aclose=AsyncMock(), download_attachment=AsyncMock(return_value=DownloadedFile(
         name="report.pdf", data=FILE_BYTES, content_type="application/pdf")),
@@ -386,12 +386,15 @@ async def test_new_channel_card_uses_create_conversation_even_with_live_sdk(adap
 
 
 @pytest.mark.asyncio
-async def test_rich_post_routes_to_cached_thread_reference(adapter):
+async def test_rich_post_routes_to_cached_thread_reference(adapter, monkeypatch):
+    send_spy = AsyncMock(return_value=SimpleNamespace(id="card-1"))
+    monkeypatch.setattr(sys.modules[type(adapter).__module__], "send_or_update_activity", send_spy)
     ctx = context()
     adapter._conv_refs[THREAD] = ctx.conversation_ref
     result = await adapter.send_rich_post(THREAD, {"template": "status", "title": "Ready"})
     assert result.success and result.message_id == "card-1"
-    sent, reference = adapter._app.activity_sender.send.await_args.args
+    sent_api, sent, reference = send_spy.await_args.args
+    assert sent_api is adapter._app.api
     assert isinstance(sent, MessageActivityInput) and reference is ctx.conversation_ref
     assert sent.model_dump(by_alias=True)["replyToId"] == "42"
     adapter._app.send.assert_not_awaited()

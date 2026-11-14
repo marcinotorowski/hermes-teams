@@ -44,6 +44,16 @@ def _trust_env() -> bool:
 
 
 class TeamsPostingMixin:
+    def _is_personal_chat(self, chat_id: str) -> bool:
+        """True for a 1:1 (personal) chat. Teams rejects threaded replies there with 400, so a
+        reply in a DM is sent as a flat message. Unknown chats are treated as not personal."""
+        raw = str(chat_id or "")
+        base = flat_conversation_id(raw)
+        refs = getattr(self, "_conv_refs", {})
+        ref = refs.get(raw) or refs.get(base)
+        kind = _field(_field(ref, "conversation"), "conversation_type", "conversationType")
+        return getattr(kind, "value", kind) == "personal"
+
     def _is_new_channel_post(self, chat_id: str, reply_to: str | None = None) -> bool:
         """Only a channel destination without an existing thread creates a root."""
         raw = str(chat_id or "")

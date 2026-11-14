@@ -252,6 +252,7 @@ _SDK_IMPORTS = {
     "microsoft_teams.api.models.adaptive_card": ("AdaptiveCardActionCardResponse", "AdaptiveCardActionMessageResponse"),
     "microsoft_teams.api.models.invoke_response": ("InvokeResponse", "AdaptiveCardInvokeResponse"),
     "microsoft_teams.apps.http.adapter": ("HttpMethod", "HttpRequest", "HttpResponse", "HttpRouteHandler"),
+    "microsoft_teams.apps.activity_send": ("send_or_update_activity",),
     "microsoft_teams.cards": ("AdaptiveCard", "ExecuteAction", "TextBlock")}
 
 
@@ -302,7 +303,9 @@ def check_teams_requirements() -> bool:
                     try:
                         bindings[name] = getattr(module, name)
                     except AttributeError as exc:  # same failure class as ``from X import Y``
-                        raise ImportError(f"cannot import name {name!r} from {module_name!r}") from exc
+                        raise ImportError(
+                            f"installed microsoft-teams-apps lacks {module_name}.{name}; "
+                            "reinstall the plugin's pinned SDK range (microsoft-teams-apps>=2.1.1,<3)") from exc
         bindings["TEAMS_SDK_AVAILABLE"] = True
         return bindings
 
@@ -311,8 +314,8 @@ def check_teams_requirements() -> bool:
     try:
         globals().update(_import())
         return True
-    except ImportError:
-        logger.error("[teams] Install this plugin's declared SDK dependencies before connecting")
+    except ImportError as exc:
+        logger.error("[teams] Teams SDK check failed: %s", exc)
         return False
 
 
@@ -486,7 +489,7 @@ class TeamsAdapter(PersonalFilesMixin, TeamsTransportMixin, TeamsFilesMixin, Bas
         """Download attachment bytes with SSRF protection. Connector URLs get the bot's bearer token;
         redirects and body size go through the shared guards (as the cache_*_from_url helpers)."""
         from tools.url_safety import create_ssrf_safe_async_client, is_safe_url
-        from gateway.platforms.base import _ssrf_redirect_guard, _read_httpx_body_with_limit
+        from gateway.platforms.base import ssrf_redirect_guard, _read_httpx_body_with_limit
         if not is_safe_url(url):
             raise ValueError("Blocked unsafe attachment URL (SSRF protection)")
         headers = {"User-Agent": "Mozilla/5.0 (compatible; HermesAgent/1.0)"}
@@ -496,7 +499,7 @@ class TeamsAdapter(PersonalFilesMixin, TeamsTransportMixin, TeamsFilesMixin, Bas
             except Exception as e:
                 logger.warning("[teams] Could not acquire Bot Framework token for attachment (%s)", type(e).__name__)
         async with create_ssrf_safe_async_client(
-            timeout=timeout, follow_redirects=True, event_hooks={"response": [_ssrf_redirect_guard]}) as client:
+            timeout=timeout, follow_redirects=True, event_hooks={"response": [ssrf_redirect_guard]}) as client:
             async with client.stream("GET", url, headers=headers) as response:
                 response.raise_for_status()
                 # Never buffer .content — a lying Content-Length must not OOM the gateway.
@@ -655,7 +658,9 @@ class TeamsAdapter(PersonalFilesMixin, TeamsTransportMixin, TeamsFilesMixin, Bas
         """Send ``activity`` through the cached ConversationReference, else ``App.send(fallback)``."""
         conv_ref = self._conv_refs.get(chat_id)
         if conv_ref:
-            result = await self._app.activity_sender.send(activity, conv_ref)
+            # microsoft-teams-apps removed ``App.activity_sender``; the supported path is the module-level
+            # ``send_or_update_activity(api, activity, ref)`` (present in 2.1.1 and 2.2.x).
+            result = await send_or_update_activity(self._app.api, activity, conv_ref)
         else:
             result = await self._app.send(chat_id, fallback)
         self._remember_sent(result)
@@ -772,7 +777,7 @@ class TeamsAdapter(PersonalFilesMixin, TeamsTransportMixin, TeamsFilesMixin, Bas
         last_message_id = None
         for chunk in self.truncate_message(self.format_message(content)):
             try:
-                if reply_to and reply_to.isdigit() and reply_to != "0":
+                if reply_to and reply_to.isdigit() and reply_to != "0" and not self._is_personal_chat(chat_id):
                     try:
                         result = await self._app.reply(chat_id, reply_to, chunk)
                     except Exception as reply_err:

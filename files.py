@@ -342,7 +342,7 @@ class TeamsFilesMixin(TeamsPostingMixin):
             from microsoft_teams.api import MessageActivityInput
             activity = MessageActivityInput.model_validate(payload)
             # The full reference includes ;messageid= and retains the originating thread.
-            if reply_to and not thread_root(str(chat_id)):
+            if reply_to and not thread_root(str(chat_id)) and not self._is_personal_chat(chat_id):
                 result = await self._app.reply(chat_id, root, activity)
                 self._remember_sent(result)
             else:
