@@ -392,3 +392,20 @@ async def test_non_channel_activity_never_performs_team_details_lookup(adapter, 
     ctx.activity.conversation.conversation_type = "personal"
     assert await adapter._ensure_file_context(ctx) is None
     ctx.api.teams.get_by_id.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failed_image_download_is_reported_not_dropped(adapter):
+    adapter._cache_attachment.return_value = None
+    media, errors = await adapter._collect_teams_media(
+        activity([{"contentType": "image/png", "contentUrl": "https://example.test/image.png"}], channel=False))
+    assert media == []
+    assert errors == ["image could not be downloaded, please upload it again"]
+
+
+@pytest.mark.asyncio
+async def test_non_image_none_result_stays_silent(adapter):
+    adapter._cache_attachment.return_value = None
+    media, errors = await adapter._collect_teams_media(
+        activity([{"contentType": "text/html", "content": "<p>body</p>"}], channel=False))
+    assert media == [] and errors == []

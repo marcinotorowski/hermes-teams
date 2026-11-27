@@ -85,6 +85,7 @@ _ALLOWED_TEAMS_SERVICE_HOSTS = frozenset({"smba.trafficmanager.net", "smba.infra
 # hostile value cannot path-traverse out of ``/v3/conversations/<id>/activities``.
 _TEAMS_CONV_ID_RE = re.compile(r"^[A-Za-z0-9:@\-_.]+$")
 _BF_TOKEN_SCOPE = "https://api.botframework.com/.default"
+_IMAGE_DOWNLOAD_ATTEMPTS = 3
 
 
 def _bf_token_request(tenant_id: str, client_id: str, client_secret: str) -> tuple[str, dict]:
@@ -624,22 +625,28 @@ class TeamsAdapter(PersonalFilesMixin, TeamsTransportMixin, TeamsFilesMixin, Bas
                 logger.warning("[teams] Failed to cache file attachment '%s' (%s)", filename, type(e).__name__)
             return None
         if content_url and content_type.startswith("image/"):
-            try:
-                if _is_botframework_attachment_url(content_url):
-                    # Connector URL needs the bot's bearer token; the generic cache helper sends none.
-                    data = await self._fetch_attachment_bytes(content_url)
-                    ext = content_type.split("/")[-1].split(";")[0] or "png"
-                    cached = await cache_media_bytes_async(data, filename=att_name or f"image.{ext}", mime_type=content_type)
-                    if not cached:
-                        logger.warning(
-                            "[teams] Bot Framework attachment '%s' returned data that failed image validation, skipping",
-                            att_name or '[unnamed attachment]')
-                        return None
-                    return cached.path, cached.media_type, "image"
-                path = await cache_image_from_url(content_url)
-                return (path, content_type, "image") if path else None
-            except Exception as e:
-                logger.warning("[teams] Failed to cache image attachment (%s)", type(e).__name__)
+            # Retry transient network errors (ConnectError, timeouts) before giving up; a single
+            # failed download otherwise drops the image silently (see files.py for the user-visible note).
+            for attempt in range(1, _IMAGE_DOWNLOAD_ATTEMPTS + 1):
+                try:
+                    if _is_botframework_attachment_url(content_url):
+                        # Connector URL needs the bot's bearer token; the generic cache helper sends none.
+                        data = await self._fetch_attachment_bytes(content_url)
+                        ext = content_type.split("/")[-1].split(";")[0] or "png"
+                        cached = await cache_media_bytes_async(data, filename=att_name or f"image.{ext}", mime_type=content_type)
+                        if not cached:
+                            logger.warning(
+                                "[teams] Bot Framework attachment '%s' returned data that failed image validation, skipping",
+                                att_name or '[unnamed attachment]')
+                            return None
+                        return cached.path, cached.media_type, "image"
+                    path = await cache_image_from_url(content_url)
+                    return (path, content_type, "image") if path else None
+                except Exception as e:
+                    logger.warning("[teams] Failed to cache image attachment (%s), attempt %d/%d",
+                                   type(e).__name__, attempt, _IMAGE_DOWNLOAD_ATTEMPTS)
+                    if attempt < _IMAGE_DOWNLOAD_ATTEMPTS:
+                        await asyncio.sleep(attempt)
             return None
         if content_url:  # direct-URL non-image attachment (video/audio/document)
             try:

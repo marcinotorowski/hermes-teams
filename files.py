@@ -232,6 +232,9 @@ class TeamsFilesMixin(TeamsPostingMixin):
                 cached = await self._cache_attachment(attachment)
                 if cached:
                     media.append(cached)
+                elif kind.startswith("image/"):
+                    # Never drop an image silently: the agent must be told it existed.
+                    errors.append("image could not be downloaded, please upload it again")
         # Teams sometimes delivers only an HTML body with attachment placeholders.
         # Fetch exactly the triggering message/reply; do not observe unrelated chatter.
         text = str(field(activity, "text", default=""))
