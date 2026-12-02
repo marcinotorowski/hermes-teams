@@ -14,6 +14,7 @@ import asyncio
 # ``os.environ`` from a cwd-discovered ``.env`` (#62935). Detect presence via find_spec only; bind symbols
 # in ``check_teams_requirements()`` behind a dotenv no-op.
 import importlib.util
+import inspect
 import json
 import logging
 import re
@@ -493,7 +494,11 @@ class TeamsAdapter(PersonalFilesMixin, TeamsTransportMixin, TeamsFilesMixin, Bas
         """Download attachment bytes with SSRF protection. Connector URLs get the bot's bearer token;
         redirects and body size go through the shared guards (as the cache_*_from_url helpers)."""
         from tools.url_safety import create_ssrf_safe_async_client, is_safe_url
-        from gateway.platforms.base import ssrf_redirect_guard, _read_httpx_body_with_limit
+        from gateway.platforms.base import ssrf_redirect_guard
+        try:  # public name in newer Hermes cores
+            from gateway.platforms.base import read_httpx_body_with_limit as _read_httpx_body_with_limit
+        except ImportError:  # older cores only have the underscore name
+            from gateway.platforms.base import _read_httpx_body_with_limit
         if not is_safe_url(url):
             raise ValueError("Blocked unsafe attachment URL (SSRF protection)")
         headers = {"User-Agent": "Mozilla/5.0 (compatible; HermesAgent/1.0)"}
@@ -716,8 +721,10 @@ class TeamsAdapter(PersonalFilesMixin, TeamsTransportMixin, TeamsFilesMixin, Bas
             return self._invoke_message(t("platform.shared.approval_expired"))
         from gateway.approval_actor import approval_refusal, refusal_text
         clicker = getattr(ctx.activity.from_, "aad_object_id", None) or getattr(ctx.activity.from_, "id", "")
+        # Newer cores take the clicked choice (and check that answer's own command); older ones do not.
+        refusal_kwargs = {"choice": choice} if "choice" in inspect.signature(approval_refusal).parameters else {}
         if requester := approval_refusal(session_key, clicker, extra=self.config.extra,
-                                         request_id=data.get("request_id"), choice=choice):
+                                         request_id=data.get("request_id"), **refusal_kwargs):
             return self._invoke_message(refusal_text(requester))
         if not has_blocking_approval(session_key) or not resolve_gateway_approval_card(
                 session_key, choice, data.get("request_id"), actor_id=clicker, extra=self.config.extra):
