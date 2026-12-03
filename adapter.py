@@ -330,6 +330,15 @@ _MEDIA_KIND_PRECEDENCE = (
     ("video", MessageType.VIDEO), ("audio", MessageType.AUDIO))
 _APPROVAL_CHOICES = {"approve_once": "once", "approve_session": "session", "approve_always": "always", "deny": "deny"}
 # choice → catalog key of the card footer; resolved through ``t()`` at click time, never at import.
+# Clarify card button verbs; resolved server-side against the pending clarify entry.
+_CLARIFY_CHOICE, _CLARIFY_OTHER = "clarify_choice", "clarify_other"
+_CLARIFY_TEXT = {  # (catalog key, English fallback) - core catalogs may lack the Teams-specific keys
+    "other": ("platform.teams.clarify.other", "\u270f\ufe0f Other (type answer)"),
+    "resolved": ("platform.teams.clarify.resolved", "\u2705 Answered: {choice}"),
+    "awaiting": ("platform.teams.clarify.awaiting", "\u270f\ufe0f Waiting for your typed answer..."),
+    "expired": ("platform.teams.clarify.expired", "\u23f3 This prompt expired. Please send a new request."),
+}
+_CLARIFY_LABEL_MAX = 100
 _APPROVAL_LABEL_KEYS = {
     "once": "platform.teams.approval.resolved_once", "session": "platform.teams.approval.resolved_session",
     "always": "platform.teams.approval.resolved_always", "deny": "platform.teams.approval.resolved_deny",
@@ -378,6 +387,8 @@ class TeamsAdapter(PersonalFilesMixin, TeamsTransportMixin, TeamsFilesMixin, Bas
         self._conv_refs: Dict[str, Any] = {}
         # prompt id → preview, reason, session, request, conversation, offered choices.
         self._approval_previews: dict[str, tuple[str, str, str, Optional[str], str, tuple[str, ...]]] = {}
+        # clarify_id -> (chat_id, message_id, question, session_key, offered choices) for live clarify cards.
+        self._clarify_cards: dict[str, tuple[str, Optional[str], str, str, tuple[str, ...]]] = {}
         self._require_mention: bool = self._parse_require_mention(config)
         # Outbound activity ids (bounded) so require_mention can exempt replies to our own messages.
         self._sent_ids: deque = deque(maxlen=500)
@@ -707,6 +718,8 @@ class TeamsAdapter(PersonalFilesMixin, TeamsTransportMixin, TeamsFilesMixin, Bas
         denied = self._card_action_denied(ctx.activity.from_)
         if denied:
             return self._invoke_message(denied)
+        if hermes_action in (_CLARIFY_CHOICE, _CLARIFY_OTHER):
+            return await self._on_clarify_action(ctx, data, hermes_action)
         choice = _APPROVAL_CHOICES.get(hermes_action)
         if not choice:
             return self._invoke_message(t("platform.teams.approval.unknown_action"))
@@ -794,6 +807,117 @@ class TeamsAdapter(PersonalFilesMixin, TeamsTransportMixin, TeamsFilesMixin, Bas
         except Exception as e:
             logger.error("[teams] send_exec_approval failed: %s", e, exc_info=True)
             return SendResult(success=False, error=str(e), retryable=True)
+
+    @staticmethod
+    def _clarify_text(name: str, **kwargs: Any) -> str:
+        key, fallback = _CLARIFY_TEXT[name]
+        text = t(key, **kwargs)
+        return fallback.format(**kwargs) if text == key else text
+
+    def _clarify_card(self, question: str, choices: Optional[tuple], *, clarify_id: str = "",
+                      session_key: str = "", footer: str = "") -> "AdaptiveCard":
+        """Question card; with ``choices`` one button per option plus Other, with ``footer`` a terminal card."""
+        body = [TextBlock(text=t("gateway.clarify.question", question=question), wrap=True, weight="Bolder")]
+        if footer:
+            body.append(TextBlock(text=footer, wrap=True))
+        actions = []
+        if choices and not footer:
+            base = {"session_key": session_key, "clarify_id": clarify_id}
+            for index, choice in enumerate(choices):
+                label = (str(choice).strip() or str(index + 1))[:_CLARIFY_LABEL_MAX]
+                actions.append(ExecuteAction(title=label, verb="hermes_clarify",
+                                             data={**base, "hermes_action": _CLARIFY_CHOICE, "choice_index": index}))
+            actions.append(ExecuteAction(title=self._clarify_text("other"), verb="hermes_clarify",
+                                         data={**base, "hermes_action": _CLARIFY_OTHER}))
+        card = AdaptiveCard().with_version("1.4").with_body(body)
+        return card.with_actions(actions) if actions else card
+
+    async def send_clarify(
+        self, chat_id: str, question: str, choices: Optional[list], clarify_id: str,
+        session_key: str, metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        """Single-choice clarify as an Adaptive Card with one button per option plus Other.
+
+        Open-ended and multi-select prompts keep the core text flow (typed reply)."""
+        multi = False
+        if choices:
+            with suppress(Exception):
+                from tools.clarify_gateway import get_pending
+                multi = bool(getattr(get_pending(clarify_id), "multi_select", False))
+        if not choices or multi or not self._app:
+            return await super().send_clarify(chat_id=chat_id, question=question, choices=choices,
+                                              clarify_id=clarify_id, session_key=session_key, metadata=metadata)
+        offered = tuple(str(c) for c in choices)
+        try:
+            card = self._clarify_card(question, offered, clarify_id=clarify_id, session_key=session_key)
+            result = await self._send_card(chat_id, card)
+        except Exception as e:
+            logger.error("[teams] send_clarify failed: %s", e, exc_info=True)
+            return await super().send_clarify(chat_id=chat_id, question=question, choices=choices,
+                                              clarify_id=clarify_id, session_key=session_key, metadata=metadata)
+        message_id = (result.get("id") if isinstance(result, dict) else getattr(result, "id", None)) if result else None
+        self._clarify_cards[clarify_id] = (chat_id, message_id, question, session_key, offered)
+        while len(self._clarify_cards) > self._EA_PREVIEWS_KEPT:
+            self._clarify_cards.pop(next(iter(self._clarify_cards)))
+        return SendResult(success=True, message_id=message_id)
+
+    async def retire_clarify_card(self, clarify_id: str, notice: str) -> None:
+        """Replace a still-live clarify card with a button-less notice (timeout, reset, typed answer).
+
+        The pop runs before the first await, so a late click or a second retire is a no-op."""
+        saved = self._clarify_cards.pop(clarify_id, None)
+        if saved is None:
+            return
+        chat_id, message_id, question, _session, _choices = saved
+        if not message_id or not self._app:
+            return
+        card = self._clarify_card(question, None, footer=notice)
+        try:
+            await self._connector_request("PUT", chat_id, message_id, payload={
+                "type": "message", "id": message_id,
+                "attachments": [{"contentType": "application/vnd.microsoft.card.adaptive",
+                                 "content": card.model_dump(by_alias=True, exclude_none=True)}]})
+        except Exception as e:
+            logger.debug("[teams] retire_clarify_card update failed: %s", e)
+
+    async def _on_clarify_action(
+        self, ctx: "ActivityContext[AdaptiveCardInvokeActivity]", data: dict, hermes_action: str,
+    ) -> "InvokeResponse[AdaptiveCardActionMessageResponse]":
+        """Clarify button click, gated like approval clicks; the clicked index is resolved
+        against the server-side choice list, never against client-supplied text."""
+        from tools import clarify_gateway as clarify_mod
+
+        # ``_on_card_action`` already ran the default-deny gate (``_card_action_denied``) before dispatching here.
+        clarify_id = str(data.get("clarify_id") or "")
+        saved = self._clarify_cards.get(clarify_id)
+        pending = clarify_mod.get_pending(clarify_id) if saved else None
+        if not saved or pending is None:
+            self._clarify_cards.pop(clarify_id, None)
+            return self._invoke_message(self._clarify_text("expired"))
+        bound_chat, _mid, question, bound_session, offered = saved
+        if (data.get("session_key") != bound_session or pending.session_key != bound_session
+                or getattr(ctx.activity.conversation, "id", "") != bound_chat):
+            return self._invoke_message(self._clarify_text("expired"))
+        if hermes_action == _CLARIFY_OTHER:
+            if not clarify_mod.mark_awaiting_text(clarify_id):
+                self._clarify_cards.pop(clarify_id, None)
+                return self._invoke_card(self._clarify_card(question, None, footer=self._clarify_text("expired")).body)
+            # Not terminal: the typed answer arrives as a normal message; the card stays registered for retire.
+            return self._invoke_card(self._clarify_card(
+                question, None, footer=self._clarify_text("awaiting")).body)
+        try:
+            index = int(data.get("choice_index"))
+            chosen = offered[index] if 0 <= index < len(offered) else None
+        except (TypeError, ValueError):
+            chosen = None
+        if chosen is None:
+            return self._invoke_message(t("platform.teams.approval.unknown_action"))
+        self._clarify_cards.pop(clarify_id, None)  # a choice is terminal either way
+        if not clarify_mod.resolve_gateway_clarify(clarify_id, chosen):
+            return self._invoke_card(self._clarify_card(question, None, footer=self._clarify_text("expired")).body)
+        logger.info("[teams] card resolved clarify (id=%s, choice_index=%d)", clarify_id, index)
+        return self._invoke_card(self._clarify_card(
+            question, None, footer=self._clarify_text("resolved", choice=chosen)).body)
 
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None
