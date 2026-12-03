@@ -21,7 +21,8 @@ Use it for channel reports, progress or blocker updates, and file-delivery posts
 | Progress, a blocker, or a request for attention | `status` | Current state, impact, and the next action or decision. |
 | An existing file with a verified durable HTTPS link | `document` through `teams_post` | What the file is and why to open it. |
 | A generated local file that must be delivered | `teams_files` with `action: upload` | Its automatically generated document card. |
-| A short answer, acknowledgement, or clarification | Normal text reply | The answer itself. |
+| A short answer or acknowledgement | Normal text reply | The answer itself. |
+| A question to the person in this conversation with 2 to 4 fixed answers | The `clarify` tool with `choices` (see Single-choice questions) | The question and one button per option. |
 
 Read [the layout recipes](references/layout-recipes.md) for composition examples. Read [the tool reference](references/tool-reference.md) when constructing a call, checking limits, or recovering from a delivery error.
 
@@ -43,10 +44,21 @@ Read [the layout recipes](references/layout-recipes.md) for composition examples
 5. When local validation is useful, use the plugin's `hermes teams-post --post-json <file> --chat-id <destination> --validate-only` in the selected profile. This validates card JSON without sending; it is not a rendered preview or delivery proof. If this CLI is unavailable, inspect the schema and prepare a draft rather than sending a “test” post.
 6. For a real send, check `success` **and a nonempty `message_id`** before saying it was posted. Confirm briefly without repeating the complete card as a second channel answer. Client appearance and recipient file access need separate checks when requested.
 
+## Single-choice questions (clarify card)
+
+When the user must pick one option, or asks for a test card with a choice, call the `clarify` tool with `question` and `choices`. The plugin renders an Adaptive Card with one button per option and an extra "Other (type answer)" button. The click returns the chosen text to you as the tool result, and the card then shows "Answered: <choice>".
+
+- It is a reply channel to the person in the current conversation. It cannot be posted into a channel with `teams_post`, and `teams_post` has no choice field.
+- Keep labels short (about 100 characters at most) and give 2 to 4 options.
+- Multi-select and open-ended questions (no `choices`) are not cards. They fall back to a typed reply.
+- If the card cannot be sent, the plugin falls back to a plain-text question. Do not report that as a card failure; say the choice came through as text.
+- Do not use it to approve sending, publishing or deleting on behalf of someone else. Only the person in the conversation can answer.
+- A link button in a `teams_post` action still only opens a URL. For "pick one", use `clarify`.
+
 ## Handle limits and failures honestly
 
 - `teams_post` creates messages; it has no edit/update operation. `reply_to` creates a reply. Hermes's normal streaming edits are handled by the adapter: repeated `teams_post` calls are not a streaming method.
-- Only `report`, `status`, and `document` inputs are supported. Do not invent tables, images, colors, columns, forms, submit actions, or arbitrary card fields. Explain an unsupported interaction and offer a supported draft or real review link.
+- Only `report`, `status`, and `document` inputs are supported by `teams_post`. Do not invent tables, images, colors, columns, forms, submit actions, or arbitrary card fields in a post. Explain an unsupported interaction and offer a supported draft or real review link. The one interactive exception is the clarify card in the section above, which is not a `teams_post` feature.
 - If content exceeds a field or the 28 KiB message-envelope limit, shorten it or link to a complete document. Do not split it into unsolicited channel posts simply to bypass the limit.
 - After a timeout or missing delivery receipt, inspect the destination before retrying. If you cannot check, report that delivery is unconfirmed instead of assuming failure and sending again.
 - If the result says the file uploaded but its Teams post failed, preserve the reported file link. Do not re-upload: that can create another copy. Once absence of the post is confirmed, retry only a `document` card pointing to the existing durable URL, or report the partial result if delivery cannot be checked.
