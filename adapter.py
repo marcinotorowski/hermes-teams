@@ -545,12 +545,17 @@ class TeamsAdapter(PersonalFilesMixin, TeamsTransportMixin, TeamsFilesMixin, Bas
         conv = activity.conversation
         conv_id = getattr(conv, "id", None)
         text = activity.text if hasattr(activity, "text") and activity.text else ""
-        if self._require_mention and getattr(conv, "conversation_type", None) != "personal":
+        conv_type = getattr(conv, "conversation_type", None)
+        if self._require_mention and conv_type in ("groupChat", "channel"):
             # RSC-delivered history: every channel/groupChat message arrives. Keep the ones that
             # @mention the bot or reply to one of its own messages; drop the rest BEFORE the
             # attachment loop so a gated post never downloads anything onto the host.
             if not self._activity_mentions_bot(activity, bot_ids, text) and getattr(activity, "reply_to_id", None) not in self._sent_ids:
-                logger.info("[teams] Message dropped reason=mention_required activity_id=%s", safe_msg_id)
+                logger.info(
+                    "[teams] Message dropped reason=mention_required activity_id=%s conversation_type=%s sender=%s",
+                    safe_msg_id,
+                    _safe_activity_log_field(conv_type, 24),
+                    _safe_activity_log_field(getattr(activity.from_, "aad_object_id", None)))
                 return
         if "<at>" in text:  # strip the <at>BotName</at> tags Teams prepends for @mentions
             text = re.sub(r"<at>[^<]*</at>\s*", "", text).strip()
